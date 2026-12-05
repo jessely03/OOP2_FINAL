@@ -13,11 +13,15 @@ import java.nio.charset.StandardCharsets;
  *   JOIN|inviteCode|userName                  enter an existing trip
  *   CHAT|text                                 send a chat message to my current trip
  *   CARD|kind|title|detail|targetPage         share an info card (kind = ITINERARY_CARD or BILL_CARD)
+ *   BILL_ADD|name|amount|payer|date|category|participantsCsv          add a synced expense
+ *   BILL_EDIT|id|name|amount|payer|date|category|participantsCsv      edit an existing synced expense
+ *   BILL_DELETE|id                                                    delete a synced expense
  *
  * SERVER -> CLIENT
  *   TRIP|tripName|dates|inviteCode            "you are now in this trip" (history follows)
  *   MEMBERS|name|role|online|name|role|online...   full member list (triples)
  *   MSG|kind|sender|text|detail|targetPage|time    one chat message (kind = TEXT, ITINERARY_CARD, BILL_CARD, SYSTEM)
+ *   BILLS|id|name|amount|payer|date|category|participantsCsv|...   full synced expense list (7 fields per bill)
  *   ERROR|text                                something went wrong
  *
  * DESIGN PATTERN: Factory Method / Utility - encode() and decode() are the single place that
@@ -33,11 +37,15 @@ public final class Protocol {
     public static final String JOIN = "JOIN";
     public static final String CHAT = "CHAT";
     public static final String CARD = "CARD";
+    public static final String BILL_ADD = "BILL_ADD";
+    public static final String BILL_EDIT = "BILL_EDIT";
+    public static final String BILL_DELETE = "BILL_DELETE";
 
     // server -> client commands
     public static final String TRIP = "TRIP";
     public static final String MEMBERS = "MEMBERS";
     public static final String MSG = "MSG";
+    public static final String BILLS = "BILLS";
     public static final String ERROR = "ERROR";
 
     public static String encode(String... fields) {

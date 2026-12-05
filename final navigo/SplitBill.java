@@ -11,20 +11,26 @@ import java.util.*;
 import java.util.List;
 
 /**
- * NaviGo - Expense Management panel (Java Swing).
+ * NaviGo - Synced Expense Management panel (Java Swing).
+ *
+ * Networking: implements ServerConnection.Listener so adding, editing, or deleting an expense
+ * syncs live with all connected members in the active trip. Starts empty like GroupPage until
+ * you join or create a trip.
  */
-public class SplitBill extends JPanel {
+public class SplitBill extends JPanel implements ServerConnection.Listener {
 
     private static final DateTimeFormatter RANGE_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH);
     private static final DateTimeFormatter SHORT_DATE = DateTimeFormatter.ofPattern("MMM d", Locale.ENGLISH);
 
-    private final List<String> members = Arrays.asList("You", "Jessie", "Vivi", "Jason");
+    private final ServerConnection connection = ServerConnection.get();
+    private final List<String> members = new ArrayList<>();
     private final Map<String, List<Expense>> tripExpensesMap = new LinkedHashMap<>();
 
-    private String currentTripKey = "Taiwan Trip";
-    private String currentTripName = "Taipei after hours";
-    private String currentDestination = "TAIPEI, TAIWAN";
-    private String currentDateRange = "Nov 20–22, 2026";
+    private boolean syncedTripActive = false;
+    private String currentTripKey = "";
+    private String currentTripName = "No trip yet";
+    private String currentDestination = "JOIN OR CREATE A TRIP";
+    private String currentDateRange = "Not connected";
 
     private JLabel heroPlaceLabel;
     private JLabel heroTitleLabel;
@@ -43,29 +49,113 @@ public class SplitBill extends JPanel {
     private DefaultTableModel settlementModel;
 
     public SplitBill() {
-        seedSampleData();
         buildPanel();
+        updateHeroLabels();
+        refreshDashboard();
+        connection.addListener(this);
+    }
+
+    // ------------------------------------------------------------------
+    // Server messages (Observer callbacks, always on the Swing thread)
+    // ------------------------------------------------------------------
+    @Override
+    public void onMessage(String[] f) {
+        switch (f[0]) {
+            case Protocol.TRIP -> {
+                syncedTripActive = true;
+                currentTripKey = f[3]; // invite code uniquely identifies the trip
+                currentTripName = f[1];
+                currentDestination = "GROUP TRIP  •  " + f[3];
+                currentDateRange = f[2];
+                tripExpensesMap.putIfAbsent(currentTripKey, new ArrayList<>());
+                updateHeroLabels();
+                refreshDashboard();
+            }
+            case Protocol.MEMBERS -> {
+                List<String> serverMembers = new ArrayList<>();
+                for (int i = 1; i + 2 < f.length; i += 3) {
+                    serverMembers.add(f[i]);
+                }
+                members.clear();
+                members.addAll(serverMembers);
+                updateHeroLabels();
+                refreshDashboard();
+            }
+            case Protocol.BILLS -> {
+                List<Expense> synced = new ArrayList<>();
+                for (int i = 1; i + 6 < f.length; i += 7) {
+                    String id = f[i];
+                    String name = f[i + 1];
+                    int amount = Integer.parseInt(f[i + 2]);
+                    String payer = f[i + 3];
+                    LocalDate date = LocalDate.parse(f[i + 4]);
+                    String category = f[i + 5];
+                    List<String> participants = new ArrayList<>();
+                    if (!f[i + 6].isEmpty()) {
+                        participants.addAll(Arrays.asList(f[i + 6].split(",")));
+                    }
+                    synced.add(new Expense(id, name, amount, payer, date, category, participants));
+                }
+                tripExpensesMap.put(currentTripKey, synced);
+                refreshDashboard();
+            }
+            default -> { /* ignore messages handled by other pages */ }
+        }
+    }
+
+    @Override
+    public void onDisconnected() {
+        syncedTripActive = false;
+        currentTripKey = "";
+        currentTripName = "No trip yet";
+        currentDestination = "JOIN OR CREATE A TRIP";
+        currentDateRange = "Disconnected from server";
+        members.clear();
+        updateHeroLabels();
         refreshDashboard();
     }
 
+    private boolean isOnlineSynced() {
+        return connection.isConnected() && syncedTripActive;
+    }
+
+    private String activeUserName() {
+        if (isOnlineSynced() && !connection.getUserName().isEmpty()) {
+            return connection.getUserName();
+        }
+        return members.isEmpty() ? "You" : members.get(0);
+    }
+
     public void setTripContext(String tripName, String destination, LocalDate start, LocalDate end, boolean isDemo) {
+        if (isOnlineSynced()) return; // Server TRIP message controls context when connected
+        if (isDemo) return;            // Do not override empty group state with demo mock data
         this.currentTripKey = tripName;
         this.currentTripName = tripName;
         this.currentDestination = destination.toUpperCase(Locale.ENGLISH);
         this.currentDateRange = start.format(RANGE_FMT) + " – " + end.format(RANGE_FMT);
+        tripExpensesMap.putIfAbsent(currentTripKey, new ArrayList<>());
 
-        if (!tripExpensesMap.containsKey(currentTripKey)) {
-            tripExpensesMap.put(currentTripKey, isDemo ? createSampleExpenses() : new ArrayList<>());
-        }
-
-        heroPlaceLabel.setText("DESTINATION  •  " + currentDestination);
-        heroTitleLabel.setText(currentTripName);
-        heroMetaLabel.setText(currentDateRange + "   |   " + members.size() + " travelers in group");
-        heroStampLabel.setText(currentDestination + "  /  NAVIGO");
-
+        updateHeroLabels();
         refreshDashboard();
     }
 
+    private void updateHeroLabels() {
+        if (!isOnlineSynced() && currentTripKey.isEmpty()) {
+            heroPlaceLabel.setText("GROUP EXPENSES");
+            heroTitleLabel.setText("No trip yet");
+            heroMetaLabel.setText("Join or create a trip on the Group page to start splitting bills");
+            heroStampLabel.setText("NOT IN TRIP");
+            return;
+        }
+        heroPlaceLabel.setText(isOnlineSynced() ? currentDestination : "DESTINATION  •  " + currentDestination);
+        heroTitleLabel.setText(currentTripName);
+        heroMetaLabel.setText(currentDateRange + "   |   " + members.size() + " travelers in group");
+        heroStampLabel.setText(isOnlineSynced() ? "LIVE SYNC  /  NAVIGO" : currentDestination + "  /  NAVIGO");
+    }
+
+    // ------------------------------------------------------------------
+    // UI Layout
+    // ------------------------------------------------------------------
     private void buildPanel() {
         setLayout(new BorderLayout());
         setBackground(Theme.BG);
@@ -108,7 +198,13 @@ public class SplitBill extends JPanel {
 
         JButton addExpense = new JButton("+  Add expense");
         stylePrimaryButton(addExpense);
-        addExpense.addActionListener(e -> showExpenseDialog(null));
+        addExpense.addActionListener(e -> {
+            if (members.isEmpty()) {
+                showError(this, "Join or create a trip on the Group page first.");
+                return;
+            }
+            showExpenseDialog(null);
+        });
 
         JPanel buttonWrapper = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 10));
         buttonWrapper.setOpaque(false);
@@ -168,14 +264,12 @@ public class SplitBill extends JPanel {
                 int width = getWidth();
                 int height = getHeight();
 
-                // Clip sudut membulat dulu
                 Shape clip = new java.awt.geom.RoundRectangle2D.Float(0, 0, width, height, 24, 24);
                 g2.setClip(clip);
 
                 g2.setColor(Theme.PRIMARY);
                 g2.fillRect(0, 0, width, height);
 
-                // Overlay gradasi gelap biar tulisan putih & lime tetap kontras
                 GradientPaint overlay = new GradientPaint(
                         0, 0, Theme.withAlpha(Theme.INK, 210),
                         width, 0, Theme.withAlpha(Theme.PRIMARY, 110)
@@ -195,7 +289,7 @@ public class SplitBill extends JPanel {
         details.setOpaque(false);
         details.setLayout(new BoxLayout(details, BoxLayout.Y_AXIS));
 
-        heroPlaceLabel = new JLabel("DESTINATION  •  " + currentDestination);
+        heroPlaceLabel = new JLabel("GROUP EXPENSES");
         heroPlaceLabel.setFont(new Font("Segoe UI", Font.BOLD, 11));
         heroPlaceLabel.setForeground(Theme.LIME);
 
@@ -203,7 +297,7 @@ public class SplitBill extends JPanel {
         heroTitleLabel.setFont(new Font("Segoe UI", Font.BOLD, 32));
         heroTitleLabel.setForeground(Color.WHITE);
 
-        heroMetaLabel = new JLabel(currentDateRange + "   |   " + members.size() + " travelers in group");
+        heroMetaLabel = new JLabel("Join or create a trip on the Group page to start splitting bills");
         heroMetaLabel.setFont(new Font("Segoe UI", Font.PLAIN, 14));
         heroMetaLabel.setForeground(Theme.PALE);
 
@@ -213,7 +307,7 @@ public class SplitBill extends JPanel {
         details.add(Box.createVerticalStrut(6));
         details.add(heroMetaLabel);
 
-        heroStampLabel = new JLabel(currentDestination + "  /  NAVIGO", SwingConstants.CENTER) {
+        heroStampLabel = new JLabel("NOT IN TRIP", SwingConstants.CENTER) {
             @Override
             protected void paintComponent(Graphics g) {
                 Graphics2D g2 = (Graphics2D) g.create();
@@ -488,6 +582,9 @@ public class SplitBill extends JPanel {
         });
     }
 
+    // ------------------------------------------------------------------
+    // Add / Edit / Delete actions (synced when connected, local offline fallback)
+    // ------------------------------------------------------------------
     private Expense getSelectedExpense() {
         int row = expenseTable.getSelectedRow();
         if (row < 0 || row >= displayedExpenses.size()) {
@@ -517,10 +614,14 @@ public class SplitBill extends JPanel {
                 JOptionPane.WARNING_MESSAGE
         );
         if (confirm == JOptionPane.YES_OPTION) {
-            currentExpenses().remove(target);
-            refreshDashboard();
-            JOptionPane.showMessageDialog(owner, "Expense deleted. Balances updated.",
-                    "NaviGo", JOptionPane.INFORMATION_MESSAGE);
+            if (isOnlineSynced()) {
+                connection.send(Protocol.BILL_DELETE, target.id);
+            } else {
+                currentExpenses().remove(target);
+                refreshDashboard();
+                JOptionPane.showMessageDialog(owner, "Expense deleted. Balances updated.",
+                        "NaviGo", JOptionPane.INFORMATION_MESSAGE);
+            }
         }
     }
 
@@ -553,6 +654,8 @@ public class SplitBill extends JPanel {
         JComboBox<String> payerBox = new JComboBox<>(members.toArray(new String[0]));
         if (isEdit && existing.payer != null) {
             payerBox.setSelectedItem(existing.payer);
+        } else {
+            payerBox.setSelectedItem(activeUserName());
         }
 
         LocalDate initialDate = (isEdit && existing.date != null) ? existing.date : LocalDate.now();
@@ -581,7 +684,7 @@ public class SplitBill extends JPanel {
         participantsLabel.setForeground(Theme.INK);
         form.add(participantsLabel, c);
 
-        JPanel checks = new JPanel(new GridLayout(2, 2, 8, 8));
+        JPanel checks = new JPanel(new GridLayout(0, 2, 8, 8));
         checks.setBackground(Theme.BG);
         checks.setBorder(new EmptyBorder(10, 12, 10, 12));
         Map<String, JCheckBox> participantChecks = new LinkedHashMap<>();
@@ -636,27 +739,38 @@ public class SplitBill extends JPanel {
 
             String payer = (String) payerBox.getSelectedItem();
             String category = (String) categoryBox.getSelectedItem();
+            String participantsCsv = String.join(",", selected);
 
-            if (isEdit) {
-                existing.name = name;
-                existing.amount = amount;
-                existing.payer = payer;
-                existing.date = date;
-                existing.category = category;
-                existing.participants = new ArrayList<>(selected);
+            if (isOnlineSynced()) {
+                if (isEdit) {
+                    connection.send(Protocol.BILL_EDIT, existing.id, name, String.valueOf(amount),
+                            payer, date.toString(), category, participantsCsv);
+                } else {
+                    connection.send(Protocol.BILL_ADD, name, String.valueOf(amount),
+                            payer, date.toString(), category, participantsCsv);
+                }
             } else {
-                Expense expense = new Expense(name, amount, payer, date, category, selected);
-                tripExpensesMap.computeIfAbsent(currentTripKey, k -> new ArrayList<>()).add(expense);
+                if (isEdit) {
+                    existing.name = name;
+                    existing.amount = amount;
+                    existing.payer = payer;
+                    existing.date = date;
+                    existing.category = category;
+                    existing.participants = new ArrayList<>(selected);
+                } else {
+                    Expense expense = new Expense(UUID.randomUUID().toString(), name, amount, payer, date, category, selected);
+                    tripExpensesMap.computeIfAbsent(currentTripKey, k -> new ArrayList<>()).add(expense);
+                }
+                refreshDashboard();
+                JOptionPane.showMessageDialog(
+                        owner,
+                        isEdit ? "Expense updated." : "Expense saved. Balances and settlement plan updated.",
+                        "NaviGo",
+                        JOptionPane.INFORMATION_MESSAGE
+                );
             }
 
-            refreshDashboard();
             dialog.dispose();
-            JOptionPane.showMessageDialog(
-                    owner,
-                    isEdit ? "Expense updated." : "Expense saved. Balances and settlement plan updated.",
-                    "NaviGo",
-                    JOptionPane.INFORMATION_MESSAGE
-            );
         });
 
         JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
@@ -693,6 +807,9 @@ public class SplitBill extends JPanel {
         JOptionPane.showMessageDialog(parent, message, "Check your input", JOptionPane.WARNING_MESSAGE);
     }
 
+    // ------------------------------------------------------------------
+    // Balance & Settlement calculation
+    // ------------------------------------------------------------------
     private List<Expense> currentExpenses() {
         return tripExpensesMap.computeIfAbsent(currentTripKey, k -> new ArrayList<>());
     }
@@ -708,10 +825,18 @@ public class SplitBill extends JPanel {
         }
         for (Expense expense : expenses) {
             total += expense.amount;
-            paid.put(expense.payer, paid.get(expense.payer) + expense.amount);
-            double eachShare = (double) expense.amount / expense.participants.size();
-            for (String participant : expense.participants) {
-                shares.put(participant, shares.get(participant) + eachShare);
+            if (paid.containsKey(expense.payer)) {
+                paid.put(expense.payer, paid.get(expense.payer) + expense.amount);
+            }
+            List<String> validParticipants = new ArrayList<>();
+            for (String p : expense.participants) {
+                if (shares.containsKey(p)) validParticipants.add(p);
+            }
+            if (!validParticipants.isEmpty()) {
+                double eachShare = (double) expense.amount / validParticipants.size();
+                for (String participant : validParticipants) {
+                    shares.put(participant, shares.get(participant) + eachShare);
+                }
             }
         }
 
@@ -720,69 +845,82 @@ public class SplitBill extends JPanel {
             balances.put(member, paid.get(member) - shares.get(member));
         }
 
+        String me = activeUserName();
+        double myBal = balances.getOrDefault(me, 0.0);
+        double myShare = shares.getOrDefault(me, 0.0);
+
         totalValue.setText(formatMoney(total));
-        boolean youPositive = balances.get("You") >= -0.009;
-        balanceValue.setText((youPositive ? "+" : "–") + formatMoney(Math.abs(balances.get("You"))));
+        boolean youPositive = myBal >= -0.009;
+        balanceValue.setText((youPositive ? "+" : "–") + formatMoney(Math.abs(myBal)));
         balanceValue.setForeground(youPositive ? Theme.PRIMARY : Theme.ERROR);
-        shareValue.setText(formatMoney(shares.get("You")));
+        shareValue.setText(formatMoney(myShare));
 
         memberListPanel.removeAll();
-        for (int i = 0; i < members.size(); i++) {
-            String member = members.get(i);
-            double bal = balances.get(member);
-            boolean pos = bal >= -0.009;
+        if (members.isEmpty()) {
+            JLabel emptyMembers = new JLabel("No members yet — join or create a trip on the Group page.");
+            emptyMembers.setFont(new Font("Segoe UI", Font.PLAIN, 13));
+            emptyMembers.setForeground(Theme.TEXT_MUTED);
+            emptyMembers.setBorder(new EmptyBorder(12, 4, 12, 4));
+            memberListPanel.add(emptyMembers);
+        } else {
+            for (int i = 0; i < members.size(); i++) {
+                String member = members.get(i);
+                double bal = balances.get(member);
+                boolean pos = bal >= -0.009;
 
-            JPanel row = new JPanel(new BorderLayout(10, 0));
-            row.setOpaque(false);
-            row.setBorder(new EmptyBorder(8, 2, 8, 2));
-            row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 54));
+                JPanel row = new JPanel(new BorderLayout(10, 0));
+                row.setOpaque(false);
+                row.setBorder(new EmptyBorder(8, 2, 8, 2));
+                row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 54));
 
-            JLabel avatar = new JLabel(initials(member), SwingConstants.CENTER) {
-                @Override
-                protected void paintComponent(Graphics g) {
-                    Graphics2D g2 = (Graphics2D) g.create();
-                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                    g2.setColor(avatarColor(member));
-                    g2.fillOval(0, 0, getWidth(), getHeight());
-                    g2.dispose();
-                    super.paintComponent(g);
+                JLabel avatar = new JLabel(initials(member), SwingConstants.CENTER) {
+                    @Override
+                    protected void paintComponent(Graphics g) {
+                        Graphics2D g2 = (Graphics2D) g.create();
+                        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                        g2.setColor(avatarColor(member));
+                        g2.fillOval(0, 0, getWidth(), getHeight());
+                        g2.dispose();
+                        super.paintComponent(g);
+                    }
+                };
+                avatar.setOpaque(false);
+                avatar.setForeground(Theme.INK);
+                avatar.setFont(new Font("Segoe UI", Font.BOLD, 11));
+                avatar.setPreferredSize(new Dimension(38, 38));
+
+                String displayName = member.equals(me) ? member + " (You)" : member;
+                JLabel details = new JLabel("<html><span style='font-size:13px;color:#18312d'><b>" + displayName +
+                        "</b></span><br><span style='font-size:11px;color:#6c807d'>Paid " +
+                        formatMoney(paid.get(member)) + "</span></html>");
+
+                JLabel badge = new JLabel((pos ? "+" : "–") + formatMoney(Math.abs(bal)), SwingConstants.CENTER) {
+                    @Override
+                    protected void paintComponent(Graphics g) {
+                        Graphics2D g2 = (Graphics2D) g.create();
+                        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                        g2.setColor(pos ? Theme.PALE : Theme.ERROR_BG);
+                        g2.fillRoundRect(0, 0, getWidth(), getHeight(), 12, 12);
+                        g2.dispose();
+                        super.paintComponent(g);
+                    }
+                };
+                badge.setOpaque(false);
+                badge.setFont(new Font("Segoe UI", Font.BOLD, 12));
+                badge.setForeground(pos ? Theme.PRIMARY : Theme.ERROR);
+                badge.setBorder(new EmptyBorder(5, 10, 5, 10));
+
+                row.add(avatar, BorderLayout.WEST);
+                row.add(details, BorderLayout.CENTER);
+                row.add(badge, BorderLayout.EAST);
+                memberListPanel.add(row);
+
+                if (i < members.size() - 1) {
+                    JSeparator sep = new JSeparator();
+                    sep.setForeground(Theme.BORDER);
+                    sep.setBackground(Color.WHITE);
+                    memberListPanel.add(sep);
                 }
-            };
-            avatar.setOpaque(false);
-            avatar.setForeground(Theme.INK);
-            avatar.setFont(new Font("Segoe UI", Font.BOLD, 11));
-            avatar.setPreferredSize(new Dimension(38, 38));
-
-            JLabel details = new JLabel("<html><span style='font-size:13px;color:#18312d'><b>" + member +
-                    "</b></span><br><span style='font-size:11px;color:#6c807d'>Paid " +
-                    formatMoney(paid.get(member)) + "</span></html>");
-
-            JLabel badge = new JLabel((pos ? "+" : "–") + formatMoney(Math.abs(bal)), SwingConstants.CENTER) {
-                @Override
-                protected void paintComponent(Graphics g) {
-                    Graphics2D g2 = (Graphics2D) g.create();
-                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                    g2.setColor(pos ? Theme.PALE : Theme.ERROR_BG);
-                    g2.fillRoundRect(0, 0, getWidth(), getHeight(), 12, 12);
-                    g2.dispose();
-                    super.paintComponent(g);
-                }
-            };
-            badge.setOpaque(false);
-            badge.setFont(new Font("Segoe UI", Font.BOLD, 12));
-            badge.setForeground(pos ? Theme.PRIMARY : Theme.ERROR);
-            badge.setBorder(new EmptyBorder(5, 10, 5, 10));
-
-            row.add(avatar, BorderLayout.WEST);
-            row.add(details, BorderLayout.CENTER);
-            row.add(badge, BorderLayout.EAST);
-            memberListPanel.add(row);
-
-            if (i < members.size() - 1) {
-                JSeparator sep = new JSeparator();
-                sep.setForeground(Theme.BORDER);
-                sep.setBackground(Color.WHITE);
-                memberListPanel.add(sep);
             }
         }
         memberListPanel.revalidate();
@@ -845,36 +983,23 @@ public class SplitBill extends JPanel {
     }
 
     private String initials(String name) {
-        if (name.equals("You")) return "YOU";
-        if (name.equals("Jessie")) return "JS";
-        if (name.equals("Vivi")) return "VV";
-        return "JN";
+        String clean = name.trim();
+        if (clean.isEmpty()) return "?";
+        String[] parts = clean.split("\\s+");
+        if (parts.length >= 2) {
+            return ("" + parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase(Locale.ENGLISH);
+        }
+        return clean.substring(0, Math.min(2, clean.length())).toUpperCase(Locale.ENGLISH);
     }
 
     private Color avatarColor(String name) {
-        if (name.equals("Jessie")) return Theme.PALE;
-        if (name.equals("Vivi")) return Theme.BORDER;
-        if (name.equals("Jason")) return Theme.BG;
-        return Theme.LIME;
+        Color[] palette = { Theme.LIME, Theme.PALE, Theme.BORDER, Theme.BG };
+        return palette[Math.abs(name.hashCode()) % palette.length];
     }
 
-    private void seedSampleData() {
-        tripExpensesMap.put(currentTripKey, createSampleExpenses());
-    }
-
-    private List<Expense> createSampleExpenses() {
-        List<Expense> list = new ArrayList<>();
-        list.add(new Expense("Dinner at Ningxia", 1200, "You",
-                LocalDate.of(2026, 11, 20), "Food & drinks", members));
-        list.add(new Expense("Taxi to hotel", 400, "Jessie",
-                LocalDate.of(2026, 11, 20), "Transport", members));
-        list.add(new Expense("Drinks", 400, "Vivi",
-                LocalDate.of(2026, 11, 20), "Food & drinks", members));
-        list.add(new Expense("Museum tickets", 400, "Jason",
-                LocalDate.of(2026, 11, 20), "Tickets", members));
-        return list;
-    }
-
+    // ------------------------------------------------------------------
+    // Data classes & custom components
+    // ------------------------------------------------------------------
     private static class RoundedCard extends JPanel {
         private final int radius;
         private final Color borderColor;
@@ -900,6 +1025,7 @@ public class SplitBill extends JPanel {
     }
 
     private static class Expense {
+        final String id;
         String name;
         int amount;
         String payer;
@@ -907,8 +1033,9 @@ public class SplitBill extends JPanel {
         String category;
         List<String> participants;
 
-        Expense(String name, int amount, String payer, LocalDate date,
+        Expense(String id, String name, int amount, String payer, LocalDate date,
                 String category, List<String> participants) {
+            this.id = id;
             this.name = name;
             this.amount = amount;
             this.payer = payer;

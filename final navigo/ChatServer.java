@@ -76,7 +76,30 @@ public class ChatServer {
     }
 
     // ------------------------------------------------------------------
-    // One trip: members, chat history, and the list of connected clients (observers)
+    // Data model: one shared expense item stored on the server
+    // ------------------------------------------------------------------
+    static final class ExpenseRecord {
+        final String id;
+        String name;
+        int amount;
+        String payer;
+        String date;
+        String category;
+        String participantsCsv;
+
+        ExpenseRecord(String id, String name, int amount, String payer, String date, String category, String participantsCsv) {
+            this.id = id;
+            this.name = name;
+            this.amount = amount;
+            this.payer = payer;
+            this.date = date;
+            this.category = category;
+            this.participantsCsv = participantsCsv;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // One trip: members, chat history, expenses, and connected clients (observers)
     // ------------------------------------------------------------------
     static final class ServerTrip {
         private static final int MAX_HISTORY = 500;
@@ -87,6 +110,7 @@ public class ChatServer {
         private final Map<String, String> roles = new LinkedHashMap<>();      // name -> Host/Member
         private final Map<String, ClientHandler> online = new HashMap<>();     // name -> connection
         private final List<String> history = new ArrayList<>();                // already-encoded MSG lines
+        private final List<ExpenseRecord> expenses = new ArrayList<>();        // shared SplitBill items
 
         ServerTrip(String name, String dates, String code) {
             this.name = name;
@@ -94,7 +118,7 @@ public class ChatServer {
             this.code = code;
         }
 
-        /** Adds a user and sends them the trip + history. Returns an error text, or null on success. */
+        /** Adds a user and sends them the trip + history + bills. Returns an error text, or null on success. */
         synchronized String join(ClientHandler handler, String user, boolean created) {
             if (online.containsKey(user)) {
                 return "The name \"" + user + "\" is already online in this trip";
@@ -104,6 +128,7 @@ public class ChatServer {
 
             handler.send(Protocol.encode(Protocol.TRIP, name, dates, code));
             for (String line : history) handler.send(line);
+            handler.send(billsLine());
 
             post("SYSTEM", "", user + (created ? " created the trip" : " joined the trip"), "", "");
             broadcast(membersLine());
@@ -126,6 +151,45 @@ public class ChatServer {
             broadcast(line);
         }
 
+        /** Adds a new expense and broadcasts the updated list to everyone in the trip. */
+        synchronized void addExpense(String user, String name, int amount, String payer, String date, String category, String participantsCsv) {
+            String id = UUID.randomUUID().toString();
+            expenses.add(new ExpenseRecord(id, name, amount, payer, date, category, participantsCsv));
+            broadcast(billsLine());
+            post("SYSTEM", "", user + " added expense \"" + name + "\" (NT$ " + amount + ")", "", "");
+        }
+
+        /** Updates an existing expense by ID and broadcasts the updated list to everyone in the trip. */
+        synchronized void editExpense(String user, String id, String name, int amount, String payer, String date, String category, String participantsCsv) {
+            for (ExpenseRecord e : expenses) {
+                if (e.id.equals(id)) {
+                    e.name = name;
+                    e.amount = amount;
+                    e.payer = payer;
+                    e.date = date;
+                    e.category = category;
+                    e.participantsCsv = participantsCsv;
+                    broadcast(billsLine());
+                    post("SYSTEM", "", user + " updated expense \"" + name + "\"", "", "");
+                    return;
+                }
+            }
+        }
+
+        /** Deletes an existing expense by ID and broadcasts the updated list to everyone in the trip. */
+        synchronized void deleteExpense(String user, String id) {
+            Iterator<ExpenseRecord> it = expenses.iterator();
+            while (it.hasNext()) {
+                ExpenseRecord e = it.next();
+                if (e.id.equals(id)) {
+                    it.remove();
+                    broadcast(billsLine());
+                    post("SYSTEM", "", user + " deleted expense \"" + e.name + "\"", "", "");
+                    return;
+                }
+            }
+        }
+
         /** Observer pattern: notify every subscribed client. */
         private void broadcast(String line) {
             for (ClientHandler h : online.values()) h.send(line);
@@ -138,6 +202,21 @@ public class ChatServer {
                 fields.add(e.getKey());
                 fields.add(e.getValue());
                 fields.add(String.valueOf(online.containsKey(e.getKey())));
+            }
+            return Protocol.encode(fields.toArray(new String[0]));
+        }
+
+        private String billsLine() {
+            List<String> fields = new ArrayList<>();
+            fields.add(Protocol.BILLS);
+            for (ExpenseRecord e : expenses) {
+                fields.add(e.id);
+                fields.add(e.name);
+                fields.add(String.valueOf(e.amount));
+                fields.add(e.payer);
+                fields.add(e.date);
+                fields.add(e.category);
+                fields.add(e.participantsCsv);
             }
             return Protocol.encode(fields.toArray(new String[0]));
         }
@@ -210,6 +289,23 @@ public class ChatServer {
                     if (f.length < 5) { error("Bad request"); return; }
                     if (!f[1].equals("ITINERARY_CARD") && !f[1].equals("BILL_CARD")) { error("Bad card"); return; }
                     trip.post(f[1], name, f[2], f[3], f[4]);
+                }
+                case Protocol.BILL_ADD -> {
+                    if (trip == null) { error("Join a trip first"); return; }
+                    if (f.length < 7) { error("Bad request"); return; }
+                    int amount = Integer.parseInt(f[2]);
+                    trip.addExpense(name, f[1], amount, f[3], f[4], f[5], f[6]);
+                }
+                case Protocol.BILL_EDIT -> {
+                    if (trip == null) { error("Join a trip first"); return; }
+                    if (f.length < 8) { error("Bad request"); return; }
+                    int amount = Integer.parseInt(f[3]);
+                    trip.editExpense(name, f[1], f[2], amount, f[4], f[5], f[6], f[7]);
+                }
+                case Protocol.BILL_DELETE -> {
+                    if (trip == null) { error("Join a trip first"); return; }
+                    if (f.length < 2) { error("Bad request"); return; }
+                    trip.deleteExpense(name, f[1]);
                 }
                 default -> error("Unknown command");
             }
