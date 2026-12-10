@@ -28,18 +28,26 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Locale;
+import java.util.prefs.Preferences;
 
-public class NaviGo extends JFrame implements Navigator {
+public class NaviGo extends JFrame implements Navigator, ServerConnection.Listener {
     private static final DateTimeFormatter RANGE = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH);
+    private static final String PREF_USER_NAME = "navigo.userName";
 
     private static final String[] SCREENS = {"Welcome", "Overview", "Trip Calendar", "Expenses", "Explore", "Group Chat"};
 
+    private final Preferences prefs = Preferences.userNodeForPackage(NaviGo.class);
+    private final ServerConnection connection = ServerConnection.get();
     private final CardLayout pages = new CardLayout();
     private final JPanel content = new JPanel(pages);
     private final JPanel[] views = new JPanel[SCREENS.length];
     private final JButton[] links = new JButton[SCREENS.length];
     private final JComboBox<Trip> tripPicker = new JComboBox<>();
     private final JLabel pageTitle = label("", 24, true);
+
+    private final JPanel userAvatarSlot = new JPanel(new GridBagLayout());
+    private final JLabel userHeaderName = label("", 14, true);
+    private final JButton changeNameBtn = new Theme.RoundedButton("Change name", Theme.PALE, Theme.PRIMARY, false);
 
     private final CalendarPanel calendarPanel = new CalendarPanel();
     private final SplitBill expensesPanel = new SplitBill();
@@ -48,7 +56,11 @@ public class NaviGo extends JFrame implements Navigator {
 
     private final ArrayList<Trip> trips = new ArrayList<>();
     private Trip trip;
+    private Trip pendingTrip;
     private int current = 0;
+
+    private String lastHost = "localhost";
+    private String lastPort = String.valueOf(Protocol.DEFAULT_PORT);
 
     public NaviGo() {
         super("NaviGo");
@@ -59,20 +71,176 @@ public class NaviGo extends JFrame implements Navigator {
         setLocationRelativeTo(null);
         setLayout(new BorderLayout());
 
+        String savedName = prefs.get(PREF_USER_NAME, "");
+        refreshUserBadge(savedName);
+
         configureTripPicker();
         add(sidebar(), BorderLayout.WEST);
         add(workspace(), BorderLayout.CENTER);
 
         Trip demo = new Trip("Taiwan Trip", "Taipei, Taiwan",
-                LocalDate.of(2026, 11, 20), LocalDate.of(2026, 11, 22), true);
+                LocalDate.of(2026, 11, 20), LocalDate.of(2026, 11, 22), true, "");
         trips.add(demo);
         tripPicker.addItem(demo);
         selectTrip(demo);
 
+        connection.addListener(this);
         tripPicker.addActionListener(event -> selectTrip((Trip) tripPicker.getSelectedItem()));
         showPage(current);
     }
 
+    // ------------------------------------------------------------------
+    // ServerConnection.Listener (confirms trip creation from ChatServer)
+    // ------------------------------------------------------------------
+    @Override
+    public void onMessage(String[] f) {
+        switch (f[0]) {
+            case Protocol.TRIP -> {
+                String serverName = f.length > 1 ? f[1] : "";
+                String serverDates = f.length > 2 ? f[2] : "";
+                String inviteCode = f.length > 3 ? f[3] : "";
+
+                if (pendingTrip != null && pendingTrip.name.equals(serverName)) {
+                    Trip confirmed = new Trip(
+                            pendingTrip.name,
+                            pendingTrip.destination,
+                            pendingTrip.start,
+                            pendingTrip.end,
+                            false,
+                            inviteCode
+                    );
+                    pendingTrip = null;
+                    trips.add(confirmed);
+                    tripPicker.addItem(confirmed);
+                    tripPicker.setSelectedItem(confirmed);
+                    if (current != 1) showPage(1);
+                } else {
+                    Trip existing = findTripByName(serverName);
+                    if (existing != null) {
+                        existing.inviteCode = inviteCode;
+                        if (trip == existing && current == 1) {
+                            showPage(1);
+                        }
+                    } else if (!serverName.isBlank()) {
+                        LocalDate today = LocalDate.now();
+                        Trip synced = new Trip(serverName, "Taiwan", today, today.plusDays(2), false, inviteCode);
+                        trips.add(synced);
+                        tripPicker.addItem(synced);
+                        tripPicker.setSelectedItem(synced);
+                    }
+                }
+            }
+            case Protocol.ERROR -> {
+                if (pendingTrip != null) {
+                    pendingTrip = null;
+                    String msg = f.length > 1 ? f[1] : "Server rejected trip creation.";
+                    error("Could not create trip: " + msg);
+                }
+            }
+            default -> { /* handled by GroupPage */ }
+        }
+    }
+
+    @Override
+    public void onDisconnected() {
+        if (pendingTrip != null) {
+            pendingTrip = null;
+            error("Disconnected from server before trip could be created.");
+        }
+    }
+
+    private Trip findTripByName(String name) {
+        for (Trip t : trips) {
+            if (t.name.equals(name)) return t;
+        }
+        return null;
+    }
+
+    private boolean ensureServerConnected() {
+        if (connection.isConnected()) return true;
+
+        String initialName = connection.getUserName();
+        if (initialName == null || initialName.isBlank()) {
+            initialName = getSavedUserName();
+        }
+        JTextField nameField = new JTextField(initialName, 16);
+        JTextField hostField = new JTextField(lastHost, 16);
+        JTextField portField = new JTextField(lastPort, 6);
+        JPanel form = new JPanel(new GridLayout(0, 1, 0, 4));
+        form.add(new JLabel("Your name"));
+        form.add(nameField);
+        form.add(new JLabel("Server address"));
+        form.add(hostField);
+        form.add(new JLabel("Port"));
+        form.add(portField);
+
+        while (JOptionPane.showConfirmDialog(this, form, "Connect to NaviGo server",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) == JOptionPane.OK_OPTION) {
+            String user = nameField.getText().trim();
+            if (user.isEmpty()) {
+                error("Please enter your name.");
+                continue;
+            }
+            lastHost = hostField.getText().trim();
+            lastPort = portField.getText().trim();
+            try {
+                connection.connect(lastHost, Integer.parseInt(lastPort), user);
+                updateSavedUserName(user);
+                return true;
+            } catch (NumberFormatException | IOException ex) {
+                error("Could not connect to server: " + ex.getMessage());
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------
+    // User profile & persistence
+    // ------------------------------------------------------------------
+    public String getSavedUserName() {
+        return prefs.get(PREF_USER_NAME, "");
+    }
+
+    public void updateSavedUserName(String newName) {
+        String clean = newName == null ? "" : newName.trim();
+        prefs.put(PREF_USER_NAME, clean);
+        refreshUserBadge(clean);
+    }
+
+    private void refreshUserBadge(String name) {
+        boolean hasName = name != null && !name.isBlank();
+        userAvatarSlot.removeAll();
+        userAvatarSlot.add(new Theme.Avatar(hasName ? name : "?", 34));
+        userHeaderName.setText(hasName ? name : "Guest");
+        changeNameBtn.setText(hasName ? "Change name" : "Set name");
+        userAvatarSlot.revalidate();
+        userAvatarSlot.repaint();
+    }
+
+    private void promptChangeName() {
+        String currentName = userHeaderName.getText().equals("Guest") ? "" : userHeaderName.getText();
+        String input = (String) JOptionPane.showInputDialog(
+                this,
+                "Enter your display name:",
+                "Change name",
+                JOptionPane.PLAIN_MESSAGE,
+                null,
+                null,
+                currentName
+        );
+        if (input == null) return;
+        String trimmed = input.trim();
+        if (trimmed.isEmpty()) {
+            error("Name cannot be empty.");
+            return;
+        }
+        updateSavedUserName(trimmed);
+        groupPage.onUserNameChanged(trimmed);
+    }
+
+    // ------------------------------------------------------------------
+    // Sidebar & Header
+    // ------------------------------------------------------------------
     private JPanel sidebar() {
         JPanel panel = new JPanel(new GridLayout(0, 1, 0, 6));
         panel.setBackground(Color.WHITE);
@@ -168,7 +336,20 @@ public class NaviGo extends JFrame implements Navigator {
         pageTitle.setForeground(Theme.WHITE);
         identity.add(mark, BorderLayout.WEST);
         identity.add(pageTitle, BorderLayout.CENTER);
+
+        JPanel userBox = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
+        userBox.setOpaque(false);
+        userAvatarSlot.setOpaque(false);
+        userHeaderName.setForeground(Theme.WHITE);
+        changeNameBtn.setBorder(new EmptyBorder(6, 12, 6, 12));
+        changeNameBtn.addActionListener(e -> promptChangeName());
+
+        userBox.add(userAvatarSlot);
+        userBox.add(userHeaderName);
+        userBox.add(changeNameBtn);
+
         header.add(identity, BorderLayout.CENTER);
+        header.add(userBox, BorderLayout.EAST);
         return header;
     }
 
@@ -231,9 +412,19 @@ public class NaviGo extends JFrame implements Navigator {
 
     private void selectTrip(Trip item) {
         if (item == null) return;
+
         trip = item;
+
+    // Always synchronize Group Chat with the selected trip.
+        groupPage.setTrip(new TripGroup(
+            item.name,
+            range(),
+            item.inviteCode
+        ));
+
         showPage(current);
     }
+
 
     private void showPage(int page) {
         current = page;
@@ -253,12 +444,27 @@ public class NaviGo extends JFrame implements Navigator {
             }
             case 3 -> {
                 expensesPanel.setTripContext(
-                        trip.name,
-                        trip.destination,
-                        trip.start,
-                        trip.end,
-                        trip.demo
+                    trip.name,
+                    trip.destination,
+                    trip.start,
+                    trip.end,
+                    trip.demo
                 );
+
+                if (trip.demo) {
+                    // Keep the original demo participants.
+                    expensesPanel.setMembers(
+                        List.of("You", "Jessie", "Vivi", "Jason"),
+            "You"
+                    );
+                } else {
+                    // Use actual members from Group Chat.
+                    expensesPanel.setMembers(
+                        groupPage.getMemberNames(),
+                        connection.getUserName()
+                    );
+                }
+
                 yield expensesPanel;
             }
             case 4 -> {
@@ -318,6 +524,7 @@ public class NaviGo extends JFrame implements Navigator {
         suggestion.add(plan);
         return suggestion;
     }
+
     private JPanel overview() {
         JPanel tripActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         tripActions.setOpaque(false);
@@ -331,9 +538,13 @@ public class NaviGo extends JFrame implements Navigator {
         ));
         screen.add(Box.createVerticalStrut(16));
 
+        String subtitle = trip.destination + "  •  " + range();
+        if (!trip.inviteCode.isEmpty()) {
+            subtitle += "  •  Invite code: " + trip.inviteCode;
+        }
         screen.add(hero(
                 trip.name,
-                trip.destination + "  •  " + range(),
+                subtitle,
                 "Open calendar",
                 event -> showPage(2)
         ));
@@ -426,11 +637,17 @@ public class NaviGo extends JFrame implements Navigator {
                     end.getField().requestFocusInWindow();
                     return;
                 }
-                Trip created = new Trip(name.getText().trim(), destination.getText().trim(), first, last, false);
-                trips.add(created);
-                tripPicker.addItem(created);
-                tripPicker.setSelectedItem(created);
-                if (current != 1) showPage(1);
+                if (!ensureServerConnected()) {
+                    warning.setText("Connect to the server to create a trip.");
+                    return;
+                }
+
+                String tripName = name.getText().trim();
+                String tripDest = destination.getText().trim();
+                String dateRangeText = first.format(RANGE) + " – " + last.format(RANGE);
+
+                pendingTrip = new Trip(tripName, tripDest, first, last, false, "");
+                connection.send(Protocol.CREATE, connection.getUserName(), tripName, dateRangeText);
                 dialog.dispose();
             } catch (DateTimeException invalid) {
                 warning.setText("Enter dates in YYYY-MM-DD format.");
@@ -455,6 +672,10 @@ public class NaviGo extends JFrame implements Navigator {
         dialog.setVisible(true);
     }
 
+    public void openCreateTripDialog() {
+        createTrip("");
+    }
+
     private static JTextField tripField(String value) {
         JTextField field = new JTextField(value, 26);
         field.setFont(Theme.font(Font.PLAIN, 14));
@@ -473,6 +694,7 @@ public class NaviGo extends JFrame implements Navigator {
         panel.add(input, BorderLayout.CENTER);
         return panel;
     }
+
     private String range() {
         return trip.start.format(RANGE) + " – " + trip.end.format(RANGE);
     }
@@ -870,6 +1092,7 @@ public class NaviGo extends JFrame implements Navigator {
             }
         }
     }
+
     private void openMap(String query) {
         String destination = URLEncoder.encode(query, StandardCharsets.UTF_8);
         openInBrowser(URI.create("https://www.google.com/maps/search/?api=1&query=" + destination));
@@ -882,6 +1105,7 @@ public class NaviGo extends JFrame implements Navigator {
             error("Could not open the link.\n" + link);
         }
     }
+
     private static JLabel label(String text, int size, boolean bold) {
         JLabel label = new JLabel(text);
         label.putClientProperty("html.disable", Boolean.TRUE);
@@ -903,13 +1127,15 @@ public class NaviGo extends JFrame implements Navigator {
         final LocalDate start;
         final LocalDate end;
         final boolean demo;
+        String inviteCode;
 
-        Trip(String name, String destination, LocalDate start, LocalDate end, boolean demo) {
+        Trip(String name, String destination, LocalDate start, LocalDate end, boolean demo, String inviteCode) {
             this.name = name;
             this.destination = destination;
             this.start = start;
             this.end = end;
             this.demo = demo;
+            this.inviteCode = inviteCode == null ? "" : inviteCode;
         }
 
         @Override
@@ -925,4 +1151,3 @@ public class NaviGo extends JFrame implements Navigator {
         });
     }
 }
-

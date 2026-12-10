@@ -18,7 +18,9 @@ public class SplitBill extends JPanel {
     private static final DateTimeFormatter RANGE_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.ENGLISH);
     private static final DateTimeFormatter SHORT_DATE = DateTimeFormatter.ofPattern("MMM d", Locale.ENGLISH);
 
-    private final List<String> members = Arrays.asList("You", "Jessie", "Vivi", "Jason");
+    private final List<String> members = new ArrayList<>(
+        List.of("You", "Jessie", "Vivi", "Jason")
+    );
     private final Map<String, List<Expense>> tripExpensesMap = new LinkedHashMap<>();
 
     private String currentTripKey = "Taiwan Trip";
@@ -816,6 +818,32 @@ public class SplitBill extends JPanel {
         if (transfers.isEmpty()) {
             settlementModel.addRow(new Object[]{"All settled up", "No balances due", formatMoney(0)});
         }
+    }
+
+    public void setMembers(List<String> tripMembers, String currentUser) {
+        members.clear();
+
+        // Always include the current user.
+        members.add("You");
+
+        if (tripMembers != null) {
+            for (String name : tripMembers) {
+                if (name == null || name.isBlank()) {
+                    continue;
+                }
+
+                // Display the current user's name as "You".
+                if (name.equals(currentUser)) {
+                    continue;
+                }
+
+                if (!members.contains(name)) {
+                    members.add(name);
+                }
+            }
+        }
+
+        refreshDashboard();
     }
 
     private List<Transfer> calculateSettlements(Map<String, Double> balances) {

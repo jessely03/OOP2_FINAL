@@ -6,4 +6,5 @@ public interface Navigator {
     String MAP = "map";
     String SPLIT_BILL = "splitBill";
     void navigateTo(String pageName);
+    void openCreateTripDialog();
 }

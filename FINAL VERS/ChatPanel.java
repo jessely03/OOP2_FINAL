@@ -1,28 +1,29 @@
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import java.awt.*;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Random;
 
 /**
- * Group chat inside a JPanel.
+ * Group chat inside a JPanel (now connected to the NaviGo server).
  *
  * Workflow:
- *  1. setTrip(trip)           -> loads that trip's history
- *  2. user types + Enter/Send -> sendText()    -> bubble appears -> mock teammate replies
- *  3. user clicks "+"         -> shareCard()   -> itinerary / bill info card appears
+ *  1. setTrip(trip)           -> shows that trip's history
+ *  2. user types + Enter/Send -> sendText() -> sent to the server -> server broadcasts it back
+ *                                -> GroupPage receives it and calls addMessage() (for everyone, sender included)
+ *  3. user clicks "+"         -> shareCard() -> same path, as an itinerary / bill info card
  *  4. user clicks card button -> Navigator opens the matching page
+ *
+ * Note: messages are NOT added locally when you send them. They appear when the server
+ * echoes them back, so every client shows the same messages in the same order.
  */
 public class ChatPanel extends JPanel {
 
     private static final int MAX_TEXT_WIDTH = 340;
 
     private final Navigator navigator;
+    private final ServerConnection connection = ServerConnection.get();
     private final JPanel messageColumn = new ScrollableColumn();
     private final JScrollPane scrollPane;
     private final JTextField input = new JTextField();
-    private final Random random = new Random();
 
     private TripGroup trip;
 
@@ -67,6 +68,11 @@ public class ChatPanel extends JPanel {
         trip.getMessages().add(m);
         messageColumn.add(buildRow(m));
         refresh();
+    }
+
+    /** True when we are connected AND inside a real trip (the empty placeholder has no invite code). */
+    private boolean canChat() {
+        return trip != null && !trip.getInviteCode().isEmpty() && connection.isConnected();
     }
 
     // ------------------------------------------------------------------
@@ -115,47 +121,39 @@ public class ChatPanel extends JPanel {
     }
 
     // ------------------------------------------------------------------
-    // Workflow actions
+    // Workflow actions (everything goes through the server)
     // ------------------------------------------------------------------
     private void sendText() {
         String text = input.getText().trim();
-        if (text.isEmpty() || trip == null) return;
+        if (text.isEmpty()) return;
+        if (!canChat()) {
+            notConnectedHint();
+            return;
+        }
         input.setText("");
-        addMessage(ChatMessage.text(MockData.CURRENT_USER, true, text));
-        scheduleMockReply();
+        connection.send(Protocol.CHAT, text);
     }
 
     private void shareCard(ChatMessage.Kind kind) {
-        if (trip == null) return;
+        if (!canChat()) {
+            notConnectedHint();
+            return;
+        }
         if (kind == ChatMessage.Kind.ITINERARY_CARD) {
             // TODO: replace with the real latest itinerary change from the calendar page
-            addMessage(ChatMessage.card(kind, MockData.CURRENT_USER, true,
-                    "Itinerary updated", "Dec 21: Dinner at Shilin Night Market, 7:00 PM", Navigator.CALENDAR));
+            connection.send(Protocol.CARD, kind.name(), "Itinerary updated",
+                    "Dec 21: Dinner at Shilin Night Market, 7:00 PM", Navigator.CALENDAR);
         } else {
             // TODO: replace with the real latest expense from the split-bill page
-            addMessage(ChatMessage.card(kind, MockData.CURRENT_USER, true,
-                    "New expense added", "Taxi to hotel - $60 split " + trip.getMembers().size() + " ways",
-                    Navigator.SPLIT_BILL));
+            connection.send(Protocol.CARD, kind.name(), "New expense added",
+                    "Taxi to hotel - $60 split " + trip.getMembers().size() + " ways", Navigator.SPLIT_BILL);
         }
     }
 
-    /** Fake a teammate answering after a moment (remove once a real backend exists). */
-    private void scheduleMockReply() {
-        final TripGroup replyTrip = trip;
-        List<Member> others = new ArrayList<>();
-        for (Member m : trip.getMembers()) {
-            if (!m.getName().equals(MockData.CURRENT_USER)) others.add(m);
-        }
-        if (others.isEmpty()) return;
-        final Member who = others.get(random.nextInt(others.size()));
-        final String[] replies = { "Got it!", "Sounds great", "Haha, agreed", "Let me check the itinerary", "OK see you there" };
-        Timer t = new Timer(1200, e -> {
-            if (replyTrip == trip) { // user may have switched trips meanwhile
-                addMessage(ChatMessage.text(who.getName(), false, replies[random.nextInt(replies.length)]));
-            }
-        });
-        t.setRepeats(false);
-        t.start();
+    private void notConnectedHint() {
+        JOptionPane.showMessageDialog(this,
+                "Connect to the server and join or create a trip first.",
+                "NaviGo chat", JOptionPane.INFORMATION_MESSAGE);
     }
 
     // ------------------------------------------------------------------
